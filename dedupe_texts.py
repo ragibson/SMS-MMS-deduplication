@@ -105,11 +105,14 @@ def read_input_xml(filepath, fix_utf16=False):
     # Regardless, opening the file here and passing it to lxml relieves memory requirements and helps avoid crashes.
     if fix_utf16:
         with open(filepath, 'r', encoding='UTF-8') as file:
+            # TODO (memory): replace with streaming repair, no lxml parser needed at all.
+            #                Need to be careful when surrogate pairs span two chunks?
             repaired_xml = fix_utf16_surrogate_pairs(file.read())
             tree = parse(BytesIO(repaired_xml.encode('UTF-8')), parser=p)
     else:
         with open(filepath, 'rb') as file:
             try:
+                # TODO (memory): replace with iterparse for memory efficiency
                 tree = parse(file, parser=p)
             except XMLSyntaxError as e:
                 raise ValueError(f"Input file '{filepath}' is an illegal XML file! "
@@ -136,6 +139,7 @@ def combine_input_xmls(filepaths, fix_utf16=False):
         raise ValueError(f"Unexpected root tag {repr(base_root.tag)} in {filepaths[0]} (expected 'smses').")
 
     for fp in filepaths[1:]:
+        # TODO (memory): separate iterparse passes for each tree with a shared duplicate detection?
         other_tree = read_input_xml(fp, fix_utf16=fix_utf16)
         other_root = other_tree.getroot()
         if other_root.tag != 'smses':
@@ -255,6 +259,7 @@ def removal_summary(element_to_remove, element_to_keep, args, field_length_limit
 
     Alongside the duplicate (removed) message, it logs the message that was kept in its place.
     """
+    # TODO (memory): will need to refactor as a streaming log file as we go
     tag_remove, tag_keep = element_to_remove.tag, element_to_keep.tag
     element_to_remove = retrieve_message_properties(element_to_remove, args, disable_ignores=True)
     element_to_keep = retrieve_message_properties(element_to_keep, args, disable_ignores=True)
@@ -286,6 +291,7 @@ def deduplicate_messages_in_tree(tree, log_file, args):
         3) a unique_message_count_by_tag dict
     """
     message_count_by_tag, unique_messages_by_tag = defaultdict(int), defaultdict(set)
+    # TODO (memory): all of these need to be replaced with a better hashing solution
     data_stripped_by_tag = defaultdict(set)  # tag -> message attributes without data fields
     data_stripped_to_original = {}  # message attributes without data fields -> original attributes
     deduplication_fields_to_element = {}
@@ -311,9 +317,11 @@ def deduplicate_messages_in_tree(tree, log_file, args):
     def remove_element(element_to_remove, element_to_keep):
         nonlocal removal_count
         log_file.write(removal_summary(element_to_remove, element_to_keep, args))
+        # TODO (memory): handle removals from iterparse in a second pass?
         tree.getroot().remove(element_to_remove)
         removal_count += 1
 
+    # TODO (memory): iterative traversal of iterparse tree and explicitly clear nodes as we go
     for child in tree.getroot().iterchildren():
         child_tag, child_attributes = retrieve_message_properties_and_tag(child, args)
 
@@ -332,7 +340,9 @@ def deduplicate_messages_in_tree(tree, log_file, args):
 
     # for some reason, some backup agents create duplicates without MMS
     # attachments, so we have to check for that failure mode as well
+    # TODO (memory): iterative traversal of iterparse tree and explicitly clear nodes as we go
     for child in tree.getroot().iterchildren():
+        # TODO (memory): hash larger messages, still keep time and address as near perfect sanity check again collisions?
         child_tag, child_attributes = retrieve_message_properties_and_tag(child, args)
         if not message_has_data(child_attributes) and child_attributes in data_stripped_by_tag[child_tag]:
             # this message has a perfect match that also includes data, so we drop it
@@ -368,6 +378,7 @@ def rewrite_tree_ids_and_count(tree, new_total):
     Without these, backup utilities may fail to restore the file (falsely believing
     that they have somehow skipped over messages or that the file itself is corrupt).
     """
+    # TODO (memory): we'll know this count after the first pass before the output writing starts
     running_id = 0
     for it in tree.iter():
         if it.tag == 'smses':
@@ -380,6 +391,7 @@ def rewrite_tree_ids_and_count(tree, new_total):
 
 def write_output_xml(tree, filepath):
     # open the file here rather than passing a filepath to help avoid crashes, see read_input_xml() for more details
+    # TODO (memory): iterative write as we perform second iterparse pass of input
     with open(filepath, 'wb') as file:
         # note that the encoding, xml_declaration, and standalone tags are required to match the SMS B&R format
         tree.write(file, encoding='UTF-8', xml_declaration=True, pretty_print=True, standalone=True)
