@@ -112,17 +112,13 @@ class IterativeXMLTree:
     def __iter__(self):
         with open(self.filepath, 'rb') as file:
             tree = iterparse(file, huge_tree=True, encoding='UTF-8', tag=EXPECTED_XML_TAGS)
-            previous_element = None
 
             try:
                 for event, element in tree:
                     if event == 'end':
-                        if previous_element is not None:
-                            ...
-                            previous_element.clear()  # free(element)
-                            # TODO: ensure nobody else stores these elements
-                        previous_element = element
+                        # TODO: ensure nobody else stores these elements
                         yield element
+                        element.clear()  # free(element)
                     else:
                         raise ValueError(f"{event} event in IterativeXMLTree?")
             except XMLSyntaxError as e:
@@ -369,12 +365,31 @@ def deduplicate_messages_in_tree(tree, output_file, log_file, args):
         if message_hash_without_data is not None:
             hashes_without_data_by_tag[child_tag].add(message_hash_without_data)
 
+    final_message_count = 0
+    for tag in hashes_by_tag:
+        # all unique messages AFTER removing the duplicates missing data/attachments.
+        # Subtle! An element in hashes_by_tag that's also in hashes_without data is a duplicate missing the
+        # attachment/data, so we will need to remove it in favor of the one with the attachment/data.
+        final_message_count += len(hashes_by_tag[tag] - hashes_without_data_by_tag.get(tag, set()))
+
     # second pass to remove duplicates and output
-    # note that the encoding, xml_declaration, and standalone tags are required to match the SMS B&R format
+    # A few flags are required to match the SMS B&R format:
+    #   1. encoding on xmlfile()
+    #   2. write of xml_declaration with standalone tag
+    #   3. pretty_print on write() calls
+    #
+    # We also need to rewrite some message IDs and counts:
+    #   1. Total message count on root <smses> element
+    #   2. Incremental (MMS) message IDs
+    # Otherwise, backup utilities may fail to restore the file (falsely believing that they have somehow skipped over
+    # messages or that the file itself is corrupt).
     with xmlfile(output_file, encoding='UTF-8') as xf:
         xf.write_declaration(standalone=True)
 
-        with xf.element(*tree.root_tag_attrib()):  # outer <smses> element
+        running_message_id = 0
+        root_tag, root_attrib = tree.root_tag_attrib()
+        root_attrib["count"] = str(final_message_count)  # update to deduplicated message count
+        with xf.element(root_tag, root_attrib):  # outer <smses> element
             for child in tree:
                 child_tag, child_attributes = retrieve_message_properties_and_tag(child, args)
                 message_hash, message_hash_without_data = hash_message_attributes(child_attributes)
@@ -390,15 +405,25 @@ def deduplicate_messages_in_tree(tree, output_file, log_file, args):
                     removal_count += 1
                 else:
                     messages_included[child_tag].add(message_hash)
+
+                    # rewrite incremental MMS IDs
+                    # TODO: do we have a test for this logic? We should ALWAYS keep this behavior
+                    if "_id" in child.attrib:
+                        child.attrib["_id"] = str(running_message_id)
+                        running_message_id += 1
+
                     xf.write(child, pretty_print=True)
                     unique_message_count_by_tag[child_tag] += 1
 
-    # sanity check that the bookkeeping is correctly keeping track of removed messages
+    # sanity checks that the bookkeeping is correctly keeping track of removed messages
     original_total_count = sum(v for v in message_count_by_tag.values())
     final_total_count = sum(v for v in unique_message_count_by_tag.values())
     if original_total_count - removal_count != final_total_count:
         raise RuntimeError(f"Removed {removal_count} messages from set of {original_total_count}, but ended up with "
                            f"inconsistent number of messages {final_total_count}?")
+    if final_total_count != final_message_count:
+        raise RuntimeError(f"First pass calculation of {final_message_count} messages was not consistent with removing "
+                           f"{removal_count} messages from the original set of {original_total_count}?")
 
     return message_count_by_tag, unique_message_count_by_tag
 
@@ -413,26 +438,6 @@ def print_summary(input_message_counts, output_message_counts):
     for message_tag in input_message_counts.keys() | output_message_counts:
         original_count, final_count = input_message_counts[message_tag], output_message_counts[message_tag]
         print("|".join(f"{x:^20}" for x in [message_tag, original_count, original_count - final_count, final_count]))
-
-
-def rewrite_tree_ids_and_count(tree, new_total):
-    """
-    Rewrites (MMS) message IDs in the XML tree and total message count in the backup.
-
-    Without these, backup utilities may fail to restore the file (falsely believing
-    that they have somehow skipped over messages or that the file itself is corrupt).
-    """
-    # TODO (memory): we'll know this count after the first pass before the output writing starts
-    running_id = 0
-    # TODO: will need to rewrite these later
-    return
-    for it in tree.iter():
-        if it.tag == 'smses':
-            it.attrib["count"] = str(new_total)
-
-        if "_id" in it.attrib:
-            it.attrib["_id"] = str(running_id)
-            running_id += 1
 
 
 if __name__ == "__main__":
@@ -457,10 +462,6 @@ if __name__ == "__main__":
             input_tree, output_file, log_file, args
         )
     print(f"Done in {time() - st:.1f} s.")
-
-    # rewrite message count and ID numbers in XML tree
-    # TODO
-    # rewrite_tree_ids_and_count(output_tree, sum(count for tag, count in output_message_counts.items()))
 
     # print summary of original and final message counts
     print_summary(input_message_counts, output_message_counts)
