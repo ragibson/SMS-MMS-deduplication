@@ -10,8 +10,9 @@ import re
 from collections import defaultdict
 from io import BytesIO
 from time import time
+from hashlib import sha512
 
-from lxml.etree import XMLParser, XMLSyntaxError, parse, iterparse
+from lxml.etree import XMLSyntaxError, parse, iterparse, xmlfile
 
 EXPECTED_XML_TAGS = {'sms', 'mms'}  # treat any direct child tags other than this as a fatal error
 RELEVANT_FIELDS = ['date', 'address', 'body', 'text', 'subject', 'm_type', 'type', 'data']
@@ -100,11 +101,13 @@ class IterativeXMLTree:
     def __init__(self, filepath):
         self.filepath = filepath
 
-    def root_tag(self):
+    def root_tag_attrib(self):
         with open(self.filepath, 'rb') as file:
             tree = iterparse(file, huge_tree=True, encoding='UTF-8', events=('start', 'end'))
             _, element = next(tree)
-            return element.tag
+            tag_attrib = (element.tag, dict(element.attrib))
+            element.clear()
+            return tag_attrib
 
     def __iter__(self):
         with open(self.filepath, 'rb') as file:
@@ -159,9 +162,11 @@ def combine_input_xmls(filepaths, fix_utf16=False):
         raise ValueError("No input files provided to combine.")
 
     base_tree = read_input_xml(filepaths[0], fix_utf16=fix_utf16)
+    root_tag = base_tree.root_tag_attrib()[0]
 
-    if base_tree.root_tag() != 'smses':
-        raise ValueError(f"Unexpected root tag {repr(base_tree.root_tag())} in {filepaths[0]} (expected 'smses').")
+    if root_tag != 'smses':
+        raise ValueError(
+            f"Unexpected root tag {repr(root_tag)} in {filepaths[0]} (expected 'smses').")
 
     for fp in filepaths[1:]:
         # TODO (memory): separate iterparse passes for each tree with a shared duplicate detection?
@@ -279,48 +284,61 @@ def strip_data_from_message(message_attributes):
     return tuple(filter(lambda x: x[0] != 'data', message_attributes))
 
 
-def removal_summary(element_to_remove, element_to_keep, args, field_length_limit=1000):
+def hash_message_attributes(message_attributes):
+    """
+    Hash message attributes for future duplicate detection.
+
+    SHA-512 was chosen as the fastest hashlib function with at least 256 bits of collision resistance.
+        It also has no known attacks: https://en.wikipedia.org/wiki/Hash_function_security_summary
+    """
+    message_hash = sha512('\0'.join(f'{k}\x1f{v}' for k, v in message_attributes).encode('utf-8')).digest()
+
+    # for some reason, some backup agents create duplicates without MMS
+    # attachments, so we have to check for that failure mode as well
+    has_data = message_has_data(message_attributes)
+    if has_data:
+        message_hash_without_data = sha512(
+            '\0'.join(f'{k}\x1f{v}' for k, v in strip_data_from_message(message_attributes)).encode('utf-8')
+        ).digest()
+    else:
+        message_hash_without_data = None
+
+    return message_hash, message_hash_without_data
+
+
+def removal_summary(element_to_remove, reason, args, field_length_limit=1000):
     """
     Returns a string of the removed message details for logging purposes.
-
-    Alongside the duplicate (removed) message, it logs the message that was kept in its place.
     """
-    # TODO (memory): will need to refactor as a streaming log file as we go
-    tag_remove, tag_keep = element_to_remove.tag, element_to_keep.tag
+    tag_remove = element_to_remove.tag
     element_to_remove = retrieve_message_properties(element_to_remove, args, disable_ignores=True)
-    element_to_keep = retrieve_message_properties(element_to_keep, args, disable_ignores=True)
 
     def collect_unique_field_data(element_attributes, field):
         return " | ".join(sorted({field_data if len(field_data) < field_length_limit
                                   else f"<LENGTH {len(field_data)} OMISSION>"
                                   for field_name, field_data in element_attributes if field == field_name}))
 
-    removal_log = []
-    for intro_str, element in [(f"Removing {tag_remove}:", element_to_remove),
-                               (f"\nIn favor of keeping {tag_keep}:", element_to_keep)]:
-        removal_log.append(intro_str)
-        for field in RELEVANT_FIELDS:
-            combined_field_data = collect_unique_field_data(element, field)
-            if combined_field_data:
-                removal_log.append(f"{field:>8}: {combined_field_data}")
+    removal_log = [f"Removing {tag_remove} due to {reason}:"]
+    for field in RELEVANT_FIELDS:
+        combined_field_data = collect_unique_field_data(element_to_remove, field)
+        if combined_field_data:
+            removal_log.append(f"{field:>8}: {combined_field_data}")
 
     return "\n".join(removal_log) + "\n\n"
 
 
-def deduplicate_messages_in_tree(tree, log_file, args):
+def deduplicate_messages_in_tree(tree, output_file, log_file, args):
     """
-    Removes duplicate messages from XML tree and additionally returns original/final message counts.
+    Removes duplicate messages from XML tree, outputs tree to a file, and returns original/final message counts.
 
     :returns:
-        1) the deduplicated XML tree
-        2) a total_message_count_by_tag dict
-        3) a unique_message_count_by_tag dict
+        1) a total_message_count_by_tag dict
+        2) a unique_message_count_by_tag dict
     """
-    message_count_by_tag, unique_messages_by_tag = defaultdict(int), defaultdict(set)
-    # TODO (memory): all of these need to be replaced with a better hashing solution
-    data_stripped_by_tag = defaultdict(set)  # tag -> message attributes without data fields
-    data_stripped_to_original = {}  # message attributes without data fields -> original attributes
-    deduplication_fields_to_element = {}
+    message_count_by_tag, unique_message_count_by_tag = defaultdict(int), defaultdict(int)
+    hashes_by_tag = defaultdict(set)  # tag -> message attribute hashes
+    hashes_without_data_by_tag = defaultdict(set)  # tag -> message attribute hashes without data field
+    messages_included = defaultdict(set)  # tag -> hashes already included in output tree
     removal_count = 0
 
     def retrieve_message_properties_and_tag(child, args):
@@ -340,46 +358,49 @@ def deduplicate_messages_in_tree(tree, log_file, args):
 
         return child_tag, child_attributes
 
-    # TODO (memory): iterative traversal of iterparse tree and explicitly clear nodes as we go
+    # first pass to hash all messages
+    # TODO: actually, only need to hash the no-data versions of the messages with data?
     for child in tree:
         child_tag, child_attributes = retrieve_message_properties_and_tag(child, args)
-
-        if child_attributes in unique_messages_by_tag[child_tag]:
-            # this message has a perfect match, so we drop it
-            # TODO: no-op for now since we'll do this in a second pass
-            # remove_element(child, deduplication_fields_to_element[child_attributes])
-            ...
-        else:
-            unique_messages_by_tag[child_tag].add(child_attributes)
-            # TODO: this child cannot be kept since it is cleared in IterativeXMLTree
-            deduplication_fields_to_element[child_attributes] = child
-            if message_has_data(child_attributes):  # only fill in the data stripping info for messages with data
-                data_stripped_attributes = strip_data_from_message(child_attributes)
-                data_stripped_by_tag[child_tag].add(data_stripped_attributes)
-                data_stripped_to_original[data_stripped_attributes] = child_attributes
+        message_hash, message_hash_without_data = hash_message_attributes(child_attributes)
 
         message_count_by_tag[child_tag] += 1
+        hashes_by_tag[child_tag].add(message_hash)
+        if message_hash_without_data is not None:
+            hashes_without_data_by_tag[child_tag].add(message_hash_without_data)
 
-    # for some reason, some backup agents create duplicates without MMS
-    # attachments, so we have to check for that failure mode as well
-    # TODO (memory): iterative traversal of iterparse tree and explicitly clear nodes as we go
-    for child in tree:
-        # TODO (memory): hash larger messages, still keep time and address as near perfect sanity check again collisions?
-        child_tag, child_attributes = retrieve_message_properties_and_tag(child, args)
-        if not message_has_data(child_attributes) and child_attributes in data_stripped_by_tag[child_tag]:
-            # this message has a perfect match that also includes data, so we drop it
-            # TODO: no-op for now since we'll do this in a second pass
-            # remove_element(child, deduplication_fields_to_element[data_stripped_to_original[child_attributes]])
-            unique_messages_by_tag[child_tag].remove(child_attributes)
+    # second pass to remove duplicates and output
+    # note that the encoding, xml_declaration, and standalone tags are required to match the SMS B&R format
+    with xmlfile(output_file, encoding='UTF-8') as xf:
+        xf.write_declaration(standalone=True)
+
+        with xf.element(*tree.root_tag_attrib()):  # outer <smses> element
+            for child in tree:
+                child_tag, child_attributes = retrieve_message_properties_and_tag(child, args)
+                message_hash, message_hash_without_data = hash_message_attributes(child_attributes)
+
+                if message_hash in hashes_without_data_by_tag[child_tag]:
+                    # duplicate without a data field, so we remove it in favor of the one with data
+                    # TODO: fragile?
+                    log_file.write(removal_summary(child, "duplicate without attachment", args))
+                    removal_count += 1
+                elif message_hash in messages_included[child_tag]:
+                    # duplicate we've already included
+                    log_file.write(removal_summary(child, "complete duplicate", args))
+                    removal_count += 1
+                else:
+                    messages_included[child_tag].add(message_hash)
+                    xf.write(child, pretty_print=True)
+                    unique_message_count_by_tag[child_tag] += 1
 
     # sanity check that the bookkeeping is correctly keeping track of removed messages
     original_total_count = sum(v for v in message_count_by_tag.values())
-    final_total_count = sum(len(v) for v in unique_messages_by_tag.values())
+    final_total_count = sum(v for v in unique_message_count_by_tag.values())
     if original_total_count - removal_count != final_total_count:
         raise RuntimeError(f"Removed {removal_count} messages from set of {original_total_count}, but ended up with "
                            f"inconsistent number of messages {final_total_count}?")
 
-    return tree, message_count_by_tag, {k: len(v) for k, v in unique_messages_by_tag.items()}
+    return message_count_by_tag, unique_message_count_by_tag
 
 
 def print_summary(input_message_counts, output_message_counts):
@@ -414,14 +435,6 @@ def rewrite_tree_ids_and_count(tree, new_total):
             running_id += 1
 
 
-def write_output_xml(tree, filepath):
-    # open the file here rather than passing a filepath to help avoid crashes, see read_input_xml() for more details
-    # TODO (memory): iterative write as we perform second iterparse pass of input
-    with open(filepath, 'wb') as file:
-        # note that the encoding, xml_declaration, and standalone tags are required to match the SMS B&R format
-        tree.write(file, encoding='UTF-8', xml_declaration=True, pretty_print=True, standalone=True)
-
-
 if __name__ == "__main__":
     # read in I/O filepaths from command line arguments
     args = parse_arguments()
@@ -434,17 +447,20 @@ if __name__ == "__main__":
     print(f"Done in {time() - st:.1f} s.")
 
     # search for duplicate messages and remove them from the XML tree
+    # open the output file here rather than passing a filepath to help avoid crashes, see read_input_xml() for details
+    # TODO: try not to open output_file unless we know we have duplicates? Temp file first?
     print(f"Preparing log file {repr(log_fp)}.")
-    with open(log_fp, "w", encoding="utf-8") as log_file:
+    with open(log_fp, "w", encoding="utf-8") as log_file, open(output_fp, "wb") as output_file:
         print("Searching for duplicates... ", end='', flush=True)
         st = time()
-        output_tree, input_message_counts, output_message_counts = deduplicate_messages_in_tree(
-            input_tree, log_file, args
+        input_message_counts, output_message_counts = deduplicate_messages_in_tree(
+            input_tree, output_file, log_file, args
         )
     print(f"Done in {time() - st:.1f} s.")
 
     # rewrite message count and ID numbers in XML tree
-    rewrite_tree_ids_and_count(output_tree, sum(count for tag, count in output_message_counts.items()))
+    # TODO
+    # rewrite_tree_ids_and_count(output_tree, sum(count for tag, count in output_message_counts.items()))
 
     # print summary of original and final message counts
     print_summary(input_message_counts, output_message_counts)
@@ -455,5 +471,4 @@ if __name__ == "__main__":
     else:
         print(f"Writing {repr(output_fp)}... ", end='', flush=True)
         st = time()
-        write_output_xml(output_tree, output_fp)
         print(f"Done in {time() - st:.1f} s")
