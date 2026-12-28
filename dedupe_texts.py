@@ -67,6 +67,9 @@ def parse_arguments():
     if not args.log_file:
         args.log_file = f"{os.path.splitext(first_input_file)[0]}_deduplication.log"
 
+    if args.input_file == args.output_file:
+        raise ValueError(f"Input file '{args.input_file}' should not be the same as the output file!")
+
     return args
 
 
@@ -98,32 +101,49 @@ def fix_utf16_surrogate_pairs(xml_content):
 class IterativeXMLTree:
     """Class to abstract away some details of lxml.etree.iterparse to keep other script logic cleaner."""
 
-    def __init__(self, filepath):
-        self.filepath = filepath
+    def __init__(self, filepaths):
+        self.filepaths = filepaths
+        self.is_root_verified = [False for _ in range(len(self.filepaths))]
 
-    def root_tag_attrib(self):
-        with open(self.filepath, 'rb') as file:
+    def root_tag_attrib(self, fp_idx=0):
+        with open(self.filepaths[0], 'rb') as file:
             tree = iterparse(file, huge_tree=True, encoding='UTF-8', events=('start', 'end'))
             _, element = next(tree)
             tag_attrib = (element.tag, dict(element.attrib))
             element.clear()
             return tag_attrib
 
-    def __iter__(self):
-        with open(self.filepath, 'rb') as file:
-            tree = iterparse(file, huge_tree=True, encoding='UTF-8', tag=EXPECTED_XML_TAGS)
+    def verify_root(self, fp_idx):
+        """Check that this filepath has the correct <smses> root element."""
+        if self.is_root_verified[fp_idx]:
+            return  # already checked
 
-            try:
-                for event, element in tree:
-                    if event == 'end':
-                        # TODO: ensure nobody else stores these elements
-                        yield element
-                        element.clear()  # free(element)
-                    else:
-                        raise ValueError(f"{event} event in IterativeXMLTree?")
-            except XMLSyntaxError as e:
-                raise ValueError(f"Input file '{self.filepath}' is an illegal XML file! "
-                                 f"You may want to try rerunning with the --fix-utf16 flag.") from e
+        root_tag, _ = self.root_tag_attrib(fp_idx)
+
+        if root_tag != 'smses':
+            raise ValueError(f"Unexpected root tag {repr(root_tag)} in {self.filepaths[fp_idx]} (expected 'smses').")
+        self.is_root_verified[fp_idx] = True
+
+    def __iter__(self):
+        """Generator to combine children (<sms> / <mms>) elements from multiple XML backups under a single tree."""
+        for fp_idx, filepath in enumerate(self.filepaths):
+            self.verify_root(fp_idx)
+
+            with open(filepath, 'rb') as file:
+                # TODO: detection of unexpected XML tags
+                tree = iterparse(file, huge_tree=True, encoding='UTF-8', tag=EXPECTED_XML_TAGS)
+
+                try:
+                    for event, element in tree:
+                        if event == 'end':
+                            # TODO: ensure nobody else stores these elements
+                            yield element
+                            element.clear()  # free(element)
+                        else:
+                            raise ValueError(f"{event} event in IterativeXMLTree?")
+                except XMLSyntaxError as e:
+                    raise ValueError(f"Input file '{filepath}' is an illegal XML file! "
+                                     f"You may want to try rerunning with the --fix-utf16 flag.") from e
 
 
 def read_input_xml(filepath, fix_utf16=False):
@@ -144,43 +164,6 @@ def read_input_xml(filepath, fix_utf16=False):
         tree = IterativeXMLTree(filepath)
 
     return tree
-
-
-def combine_input_xmls(filepaths, fix_utf16=False):
-    """
-    Read one or more XML backups and combine their messages under a single root tree.
-
-    The first file acts as the base tree; all subsequent files' children (<sms> / <mms>)
-    are appended to the base tree root. The base count is not updated here; the final
-    count is rewritten after deduplication.
-    """
-    if not filepaths:
-        raise ValueError("No input files provided to combine.")
-
-    base_tree = read_input_xml(filepaths[0], fix_utf16=fix_utf16)
-    root_tag = base_tree.root_tag_attrib()[0]
-
-    if root_tag != 'smses':
-        raise ValueError(
-            f"Unexpected root tag {repr(root_tag)} in {filepaths[0]} (expected 'smses').")
-
-    for fp in filepaths[1:]:
-        # TODO (memory): separate iterparse passes for each tree with a shared duplicate detection?
-        raise NotImplementedError("Multi-file input not yet implemented with iterparse.")
-        other_tree = read_input_xml(fp, fix_utf16=fix_utf16)
-        other_root = other_tree.getroot()
-        if other_root.tag != 'smses':
-            raise ValueError(f"Unexpected root tag {repr(other_root.tag)} in {fp} (expected 'smses').")
-
-        # Append only expected message elements
-        for child in other_root.iterchildren():
-            if child.tag in EXPECTED_XML_TAGS:
-                base_root.append(child)
-            else:
-                # Ignore any non-message children silently? Prefer strictness consistent with later checks
-                raise ValueError(f"Encountered unexpected XML tag {repr(child.tag)} directly under root in {fp}.")
-
-    return base_tree
 
 
 def retrieve_message_properties(child, args, disable_ignores=False):
@@ -323,7 +306,7 @@ def removal_summary(element_to_remove, reason, args, field_length_limit=1000):
     return "\n".join(removal_log) + "\n\n"
 
 
-def deduplicate_messages_in_tree(tree, output_file, log_file, args):
+def deduplicate_messages_in_tree(tree, output_filepath, log_file, args):
     """
     Removes duplicate messages from XML tree, outputs tree to a file, and returns original/final message counts.
 
@@ -355,7 +338,6 @@ def deduplicate_messages_in_tree(tree, output_file, log_file, args):
         return child_tag, child_attributes
 
     # first pass to hash all messages
-    # TODO: actually, only need to hash the no-data versions of the messages with data?
     for child in tree:
         child_tag, child_attributes = retrieve_message_properties_and_tag(child, args)
         message_hash, message_hash_without_data = hash_message_attributes(child_attributes)
@@ -372,23 +354,27 @@ def deduplicate_messages_in_tree(tree, output_file, log_file, args):
         # attachment/data, so we will need to remove it in favor of the one with the attachment/data.
         final_message_count += len(hashes_by_tag[tag] - hashes_without_data_by_tag.get(tag, set()))
 
+    if final_message_count == sum(message_count_by_tag.values()):
+        # no duplicates, skip output
+        return message_count_by_tag, message_count_by_tag
+
     # second pass to remove duplicates and output
     # A few flags are required to match the SMS B&R format:
     #   1. encoding on xmlfile()
     #   2. write of xml_declaration with standalone tag
     #   3. pretty_print on write() calls
-    #
-    # We also need to rewrite some message IDs and counts:
-    #   1. Total message count on root <smses> element
-    #   2. Incremental (MMS) message IDs
-    # Otherwise, backup utilities may fail to restore the file (falsely believing that they have somehow skipped over
-    # messages or that the file itself is corrupt).
-    with xmlfile(output_file, encoding='UTF-8') as xf:
+    # Open an output file here rather than passing a filepath to help avoid crashes, see read_input_xml() for details
+    with open(output_fp, "wb") as output_file, xmlfile(output_file, encoding='UTF-8') as xf:
         xf.write_declaration(standalone=True)
 
-        running_message_id = 0
+        # We also need to rewrite some message IDs and counts:
+        #   1. Total message count on root <smses> element
+        #   2. Incremental (MMS) message IDs
+        # Otherwise, backup utilities may fail to restore the file (falsely believing that they have somehow skipped
+        # over messages or that the file itself is corrupt).
         root_tag, root_attrib = tree.root_tag_attrib()
         root_attrib["count"] = str(final_message_count)  # update to deduplicated message count
+        running_message_id = 0
         with xf.element(root_tag, root_attrib):  # outer <smses> element
             for child in tree:
                 child_tag, child_attributes = retrieve_message_properties_and_tag(child, args)
@@ -448,28 +434,21 @@ if __name__ == "__main__":
     # read and optionally combine input XML file(s)
     print(f"Reading {', '.join(repr(fp) for fp in input_fps)}... ", end='', flush=True)
     st = time()
-    input_tree = combine_input_xmls(input_fps, fix_utf16=args.fix_utf16)
+    input_tree = IterativeXMLTree(input_fps)  # TODO: fix_utf16=args.fix_utf16
     print(f"Done in {time() - st:.1f} s.")
 
     # search for duplicate messages and remove them from the XML tree
-    # open the output file here rather than passing a filepath to help avoid crashes, see read_input_xml() for details
-    # TODO: try not to open output_file unless we know we have duplicates? Temp file first?
     print(f"Preparing log file {repr(log_fp)}.")
-    with open(log_fp, "w", encoding="utf-8") as log_file, open(output_fp, "wb") as output_file:
+    with open(log_fp, "w", encoding="utf-8") as log_file:
         print("Searching for duplicates... ", end='', flush=True)
         st = time()
         input_message_counts, output_message_counts = deduplicate_messages_in_tree(
-            input_tree, output_file, log_file, args
+            input_tree, output_fp, log_file, args
         )
     print(f"Done in {time() - st:.1f} s.")
 
     # print summary of original and final message counts
     print_summary(input_message_counts, output_message_counts)
 
-    # write the trimmed XML tree to the output file (if any duplicates were removed)
     if input_message_counts == output_message_counts:
-        print("No duplicate messages found. Skipping writing of output file.")
-    else:
-        print(f"Writing {repr(output_fp)}... ", end='', flush=True)
-        st = time()
-        print(f"Done in {time() - st:.1f} s")
+        print("No duplicate messages found. Skipped writing of output file.")
