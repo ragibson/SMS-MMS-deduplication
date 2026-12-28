@@ -11,7 +11,7 @@ from collections import defaultdict
 from io import BytesIO
 from time import time
 
-from lxml.etree import XMLParser, XMLSyntaxError, parse
+from lxml.etree import XMLParser, XMLSyntaxError, parse, iterparse
 
 EXPECTED_XML_TAGS = {'sms', 'mms'}  # treat any direct child tags other than this as a fatal error
 RELEVANT_FIELDS = ['date', 'address', 'body', 'text', 'subject', 'm_type', 'type', 'data']
@@ -94,9 +94,40 @@ def fix_utf16_surrogate_pairs(xml_content):
     return surrogate_re.sub(replace_surrogate_pair, xml_content)
 
 
-def read_input_xml(filepath, fix_utf16=False):
-    p = XMLParser(huge_tree=True, encoding='UTF-8')  # huge_tree is required for larger backups
+class IterativeXMLTree:
+    """Class to abstract away some details of lxml.etree.iterparse to keep other script logic cleaner."""
 
+    def __init__(self, filepath):
+        self.filepath = filepath
+
+    def root_tag(self):
+        with open(self.filepath, 'rb') as file:
+            tree = iterparse(file, huge_tree=True, encoding='UTF-8', events=('start', 'end'))
+            _, element = next(tree)
+            return element.tag
+
+    def __iter__(self):
+        with open(self.filepath, 'rb') as file:
+            tree = iterparse(file, huge_tree=True, encoding='UTF-8', tag=EXPECTED_XML_TAGS)
+            previous_element = None
+
+            try:
+                for event, element in tree:
+                    if event == 'end':
+                        if previous_element is not None:
+                            ...
+                            previous_element.clear()  # free(element)
+                            # TODO: ensure nobody else stores these elements
+                        previous_element = element
+                        yield element
+                    else:
+                        raise ValueError(f"{event} event in IterativeXMLTree?")
+            except XMLSyntaxError as e:
+                raise ValueError(f"Input file '{self.filepath}' is an illegal XML file! "
+                                 f"You may want to try rerunning with the --fix-utf16 flag.") from e
+
+
+def read_input_xml(filepath, fix_utf16=False):
     # NOTE: lxml (and other Python XML parsing libraries) have issues with large XML files or element, usually
     # crashing with cryptic or misleading error messages. It's suspected that this is due to poor memory management.
     #
@@ -107,16 +138,11 @@ def read_input_xml(filepath, fix_utf16=False):
         with open(filepath, 'r', encoding='UTF-8') as file:
             # TODO (memory): replace with streaming repair, no lxml parser needed at all.
             #                Need to be careful when surrogate pairs span two chunks?
+            raise NotImplementedError("--fix-utf16 not yet implemented with iterparse.")
             repaired_xml = fix_utf16_surrogate_pairs(file.read())
             tree = parse(BytesIO(repaired_xml.encode('UTF-8')), parser=p)
     else:
-        with open(filepath, 'rb') as file:
-            try:
-                # TODO (memory): replace with iterparse for memory efficiency
-                tree = parse(file, parser=p)
-            except XMLSyntaxError as e:
-                raise ValueError(f"Input file '{filepath}' is an illegal XML file! "
-                                 f"You may want to try rerunning with the --fix-utf16 flag.") from e
+        tree = IterativeXMLTree(filepath)
 
     return tree
 
@@ -133,13 +159,13 @@ def combine_input_xmls(filepaths, fix_utf16=False):
         raise ValueError("No input files provided to combine.")
 
     base_tree = read_input_xml(filepaths[0], fix_utf16=fix_utf16)
-    base_root = base_tree.getroot()
 
-    if base_root.tag != 'smses':
-        raise ValueError(f"Unexpected root tag {repr(base_root.tag)} in {filepaths[0]} (expected 'smses').")
+    if base_tree.root_tag() != 'smses':
+        raise ValueError(f"Unexpected root tag {repr(base_tree.root_tag())} in {filepaths[0]} (expected 'smses').")
 
     for fp in filepaths[1:]:
         # TODO (memory): separate iterparse passes for each tree with a shared duplicate detection?
+        raise NotImplementedError("Multi-file input not yet implemented with iterparse.")
         other_tree = read_input_xml(fp, fix_utf16=fix_utf16)
         other_root = other_tree.getroot()
         if other_root.tag != 'smses':
@@ -314,22 +340,18 @@ def deduplicate_messages_in_tree(tree, log_file, args):
 
         return child_tag, child_attributes
 
-    def remove_element(element_to_remove, element_to_keep):
-        nonlocal removal_count
-        log_file.write(removal_summary(element_to_remove, element_to_keep, args))
-        # TODO (memory): handle removals from iterparse in a second pass?
-        tree.getroot().remove(element_to_remove)
-        removal_count += 1
-
     # TODO (memory): iterative traversal of iterparse tree and explicitly clear nodes as we go
-    for child in tree.getroot().iterchildren():
+    for child in tree:
         child_tag, child_attributes = retrieve_message_properties_and_tag(child, args)
 
         if child_attributes in unique_messages_by_tag[child_tag]:
             # this message has a perfect match, so we drop it
-            remove_element(child, deduplication_fields_to_element[child_attributes])
+            # TODO: no-op for now since we'll do this in a second pass
+            # remove_element(child, deduplication_fields_to_element[child_attributes])
+            ...
         else:
             unique_messages_by_tag[child_tag].add(child_attributes)
+            # TODO: this child cannot be kept since it is cleared in IterativeXMLTree
             deduplication_fields_to_element[child_attributes] = child
             if message_has_data(child_attributes):  # only fill in the data stripping info for messages with data
                 data_stripped_attributes = strip_data_from_message(child_attributes)
@@ -341,12 +363,13 @@ def deduplicate_messages_in_tree(tree, log_file, args):
     # for some reason, some backup agents create duplicates without MMS
     # attachments, so we have to check for that failure mode as well
     # TODO (memory): iterative traversal of iterparse tree and explicitly clear nodes as we go
-    for child in tree.getroot().iterchildren():
+    for child in tree:
         # TODO (memory): hash larger messages, still keep time and address as near perfect sanity check again collisions?
         child_tag, child_attributes = retrieve_message_properties_and_tag(child, args)
         if not message_has_data(child_attributes) and child_attributes in data_stripped_by_tag[child_tag]:
             # this message has a perfect match that also includes data, so we drop it
-            remove_element(child, deduplication_fields_to_element[data_stripped_to_original[child_attributes]])
+            # TODO: no-op for now since we'll do this in a second pass
+            # remove_element(child, deduplication_fields_to_element[data_stripped_to_original[child_attributes]])
             unique_messages_by_tag[child_tag].remove(child_attributes)
 
     # sanity check that the bookkeeping is correctly keeping track of removed messages
@@ -380,6 +403,8 @@ def rewrite_tree_ids_and_count(tree, new_total):
     """
     # TODO (memory): we'll know this count after the first pass before the output writing starts
     running_id = 0
+    # TODO: will need to rewrite these later
+    return
     for it in tree.iter():
         if it.tag == 'smses':
             it.attrib["count"] = str(new_total)
