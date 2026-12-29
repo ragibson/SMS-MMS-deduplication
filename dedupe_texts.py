@@ -140,7 +140,7 @@ class IterativeXMLTree:
                 yield from parser.read_events()
             parser.close()
 
-    def root_tag_attrib(self, fp_idx=0):
+    def root_tag_attrib(self):
         tree = self._parser(self.filepaths[0], fix_utf16=self.fix_utf16, events=('start', 'end'))
         _, element = next(tree)
         tag_attrib = (element.tag, dict(element.attrib))
@@ -286,7 +286,7 @@ def strip_data_from_message(message_attributes):
     return tuple(filter(lambda x: x[0] != 'data', message_attributes))
 
 
-def hash_message_attributes(message_attributes):
+def hash_message_attributes(message_attributes, skip_hash_without_data=False):
     """
     Hash message attributes for future duplicate detection.
 
@@ -297,11 +297,11 @@ def hash_message_attributes(message_attributes):
 
     # for some reason, some backup agents create duplicates without MMS
     # attachments, so we have to check for that failure mode as well
-    has_data = message_has_data(message_attributes)
-    if has_data:
-        message_hash_without_data = sha512(
-            '\0'.join(f'{k}\x1f{v}' for k, v in strip_data_from_message(message_attributes)).encode('utf-8')
-        ).digest()
+    if not skip_hash_without_data:
+        if message_has_data(message_attributes):
+            message_hash_without_data = sha512(
+                '\0'.join(f'{k}\x1f{v}' for k, v in strip_data_from_message(message_attributes)).encode('utf-8')
+            ).digest()
     else:
         message_hash_without_data = None
 
@@ -387,7 +387,7 @@ def deduplicate_messages_in_tree(tree, output_filepath, log_file, args):
     #   2. write of xml_declaration with standalone tag
     #   3. manually perform pretty printing with indentation (lxml does not support pretty_print iteratively)
     # Open an output file here rather than passing a filepath to help avoid crashes, see read_input_xml() for details
-    with open(output_fp, "wb") as output_file, xmlfile(output_file, encoding='UTF-8') as xf:
+    with open(output_filepath, "wb") as output_file, xmlfile(output_file, encoding='UTF-8') as xf:
         xf.write_declaration(standalone=True)
 
         # We also need to rewrite some message IDs and counts:
@@ -402,7 +402,7 @@ def deduplicate_messages_in_tree(tree, output_filepath, log_file, args):
             xf.write("\n")
             for child in tree:
                 child_tag, child_attributes = retrieve_message_properties_and_tag(child, args)
-                message_hash, message_hash_without_data = hash_message_attributes(child_attributes)
+                message_hash, _ = hash_message_attributes(child_attributes, skip_hash_without_data=True)
 
                 if message_hash in hashes_without_data_by_tag[child_tag] and not message_has_data(child_attributes):
                     # duplicate without a data field, so we remove it in favor of the one with data
