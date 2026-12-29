@@ -415,11 +415,11 @@ def deduplicate_messages_in_tree(tree, output_filepath, log_file, args):
                     messages_included[child_tag].add(message_hash)
 
                     # rewrite incremental MMS IDs
-                    # TODO: We should ALWAYS keep this behavior and need to add a test for this
                     if "_id" in child.attrib:
                         child.attrib["_id"] = str(running_message_id)
                         running_message_id += 1
 
+                    # TODO: extra styling needed to match B&R format?
                     xf.write(child, pretty_print=True)
                     unique_message_count_by_tag[child_tag] += 1
 

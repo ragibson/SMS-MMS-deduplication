@@ -62,6 +62,18 @@ def check_all_elements_unedited(input_filepaths, output_filepath):
     return all(element in input_elements for element in output_elements)
 
 
+def check_sequential_ids(xml_filepath):
+    """Verify that all "_id" values are sequential in the XML file."""
+    tree = read_input_xml(xml_filepath)
+    running_id = 0
+    for child in tree.getroot().iterchildren():
+        if "_id" in child.attrib:
+            if child.attrib["_id"] != str(running_id):
+                raise ValueError(f"Child IDs are not sequential in '{xml_filepath}'!")
+            running_id += 1
+    return True
+
+
 def clean_up_test_output(output_log_files=(TEST_OUTPUT_XML, TEST_LOG_FILE)):
     for fp in output_log_files:
         if os.path.exists(fp):
