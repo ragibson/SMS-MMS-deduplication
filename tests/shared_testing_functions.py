@@ -74,6 +74,7 @@ def check_sequential_ids(xml_filepath):
             if child.attrib["_id"] != str(running_id):
                 raise ValueError(f"Child IDs are not sequential in '{xml_filepath}'!")
             running_id += 1
+    assert running_id > 0  # sanity check there was at least one ID
     return True
 
 
@@ -117,6 +118,9 @@ def run_deduplication(filepaths, flags='', return_memory_usage=False):
             break
         time.sleep(0.001)  # checking every 1ms
     proc.wait()
+
+    if proc.returncode != 0:
+        raise RuntimeError("Deduplication subprocess failed!")
 
     if return_memory_usage:
         return peak_rss

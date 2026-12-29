@@ -1,5 +1,5 @@
 <?xml version='1.0' encoding='UTF-8' standalone='yes' ?>
-<smses count="7" type="full">
+<smses count="8" type="full">
     <sms protocol="0" address="+11111111111" date="1600000000000" type="1" subject="null"
          body="Some text content here"/>
     <mms _id="0" date="1700000000000" address="+11111111111~+11111111112">

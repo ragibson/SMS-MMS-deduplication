@@ -66,8 +66,8 @@ def parse_arguments():
     if not args.log_file:
         args.log_file = f"{os.path.splitext(first_input_file)[0]}_deduplication.log"
 
-    if args.input_file == args.output_file:
-        raise ValueError(f"Input file '{args.input_file}' should not be the same as the output file!")
+    if any(os.path.abspath(fp) == os.path.abspath(args.output_file) for fp in args.input_file):
+        raise ValueError(f"Input file should not be the same as the output file '{args.output_file}'!")
 
     return args
 
@@ -96,6 +96,9 @@ class IterativeXMLTree:
     """Class to abstract away iterative XML parsing details to keep other script logic cleaner."""
 
     def __init__(self, filepaths, fix_utf16):
+        if not filepaths:
+            raise ValueError("No input files provided to combine.")
+
         self.filepaths = filepaths
         self.fix_utf16 = fix_utf16
 
@@ -141,11 +144,14 @@ class IterativeXMLTree:
             parser.close()
 
     def root_tag_attrib(self):
-        tree = self._parser(self.filepaths[0], fix_utf16=self.fix_utf16, events=('start', 'end'))
-        _, element = next(tree)
-        tag_attrib = (element.tag, dict(element.attrib))
-        element.clear()
-        return tag_attrib
+        tree = self._parser(self.filepaths[0], fix_utf16=self.fix_utf16, events=('start',))
+        try:
+            _, element = next(tree)
+            tag_attrib = (element.tag, dict(element.attrib))
+            element.clear()
+            return tag_attrib
+        finally:
+            tree.close()
 
     @staticmethod
     def is_depth_one(element, filepath):
@@ -182,11 +188,16 @@ class IterativeXMLTree:
                         # NOTE: callers MUST NOT store these elements
                         yield element
                         element.clear()  # free(element)
+                        parent = element.getparent()
+                        while element.getprevious() is not None:
+                            del parent[0]
                     else:
                         raise ValueError(f"{event} event in IterativeXMLTree?")
             except XMLSyntaxError as e:
-                raise ValueError(f"Input file '{filepath}' is an illegal XML file! "
-                                 f"You may want to try rerunning with the --fix-utf16 flag.") from e
+                if not self.fix_utf16:
+                    raise ValueError(f"Input file '{filepath}' is an illegal XML file! "
+                                     f"You may want to try rerunning with the --fix-utf16 flag.") from e
+                raise e
 
 
 def retrieve_message_properties(child, args, disable_ignores=False):
@@ -297,11 +308,10 @@ def hash_message_attributes(message_attributes, skip_hash_without_data=False):
 
     # for some reason, some backup agents create duplicates without MMS
     # attachments, so we have to check for that failure mode as well
-    if not skip_hash_without_data:
-        if message_has_data(message_attributes):
-            message_hash_without_data = sha512(
-                '\0'.join(f'{k}\x1f{v}' for k, v in strip_data_from_message(message_attributes)).encode('utf-8')
-            ).digest()
+    if not skip_hash_without_data and message_has_data(message_attributes):
+        message_hash_without_data = sha512(
+            '\0'.join(f'{k}\x1f{v}' for k, v in strip_data_from_message(message_attributes)).encode('utf-8')
+        ).digest()
     else:
         message_hash_without_data = None
 
@@ -386,7 +396,7 @@ def deduplicate_messages_in_tree(tree, output_filepath, log_file, args):
     #   1. encoding on xmlfile()
     #   2. write of xml_declaration with standalone tag
     #   3. manually perform pretty printing with indentation (lxml does not support pretty_print iteratively)
-    # Open an output file here rather than passing a filepath to help avoid crashes, see read_input_xml() for details
+    # Open an output file rather than passing a filepath to help avoid crashes, see IterativeXMLTree._parser for details
     with open(output_filepath, "wb") as output_file, xmlfile(output_file, encoding='UTF-8') as xf:
         xf.write_declaration(standalone=True)
 
@@ -398,7 +408,7 @@ def deduplicate_messages_in_tree(tree, output_filepath, log_file, args):
         root_tag, root_attrib = tree.root_tag_attrib()
         root_attrib["count"] = str(final_message_count)  # update to deduplicated message count
         running_message_id = 0
-        with xf.element(root_tag, root_attrib, indent=b""):  # outer <smses> element
+        with xf.element(root_tag, root_attrib):  # outer <smses> element
             xf.write("\n")
             for child in tree:
                 child_tag, child_attributes = retrieve_message_properties_and_tag(child, args)
@@ -456,10 +466,8 @@ if __name__ == "__main__":
     input_fps, output_fp, log_fp = args.input_file, args.output_file, args.log_file
 
     # read and optionally combine input XML file(s)
-    print(f"Reading {', '.join(repr(fp) for fp in input_fps)}... ", end='', flush=True)
-    st = time()
+    print(f"Preparing {', '.join(repr(fp) for fp in input_fps)}.")
     input_tree = IterativeXMLTree(input_fps, fix_utf16=args.fix_utf16)
-    print(f"Done in {time() - st:.1f} s.")
 
     # search for duplicate messages and remove them from the XML tree
     print(f"Preparing log file {repr(log_fp)}.")

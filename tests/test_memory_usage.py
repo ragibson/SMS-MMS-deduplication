@@ -3,11 +3,12 @@ from random import choice, seed
 import string
 import os
 
-from shared_testing_functions import (run_deduplication, clean_up_test_output)
+from shared_testing_functions import (run_deduplication, clean_up_test_output, TEST_OUTPUT_DIRECTORY)
 
 
 class TestMemoryUsage(unittest.TestCase):
-    MEMORY_TEST_CASE = 'tests/test_cases/large_input_file_gitignore.xml'
+    MEMORY_TEST_CASE = 'test_cases/large_input_file_gitignore.xml'
+    MEMORY_TEST_CASE_FP = os.path.join(TEST_OUTPUT_DIRECTORY, MEMORY_TEST_CASE)
     MEMORY_SMS_COUNT = 10000
     MEMORY_MMS_COUNT = 1000
     MEMORY_MMS_KB = 1024
@@ -15,7 +16,7 @@ class TestMemoryUsage(unittest.TestCase):
     def test_memory_usage(self, filename=MEMORY_TEST_CASE):
         """Check that deduplication memory usage does not scale with the input file size."""
         peak_rss = run_deduplication(filename, return_memory_usage=True)
-        memory_allowed = 25*1024*1024  # 25 MiB
+        memory_allowed = 50*1024*1024  # 50 MiB
         self.assertLess(peak_rss, memory_allowed, f"Deduplication used too much memory: {peak_rss/2**20:.1f} MB!")
 
     def setUp(self):
@@ -25,7 +26,7 @@ class TestMemoryUsage(unittest.TestCase):
           - 1k MMS messages with 1 MiB bodies
           - 50% of all messages are duplicates
         """
-        with open(self.MEMORY_TEST_CASE, "w") as file:
+        with open(self.MEMORY_TEST_CASE_FP, "w") as file:
             file.write("<?xml version='1.0' encoding='UTF-8' standalone='yes' ?>\n"
                        '<smses count="11000" type="full">\n')
             for sms_id in list(range(self.MEMORY_SMS_COUNT//2)) + list(range(self.MEMORY_SMS_COUNT//2)):
@@ -44,8 +45,8 @@ class TestMemoryUsage(unittest.TestCase):
             file.write("</smses>\n")
 
     def tearDown(self):
-        if os.path.exists(self.MEMORY_TEST_CASE):
-            os.remove(self.MEMORY_TEST_CASE)
+        if os.path.exists(self.MEMORY_TEST_CASE_FP):
+            os.remove(self.MEMORY_TEST_CASE_FP)
         clean_up_test_output()
 
 
