@@ -103,7 +103,6 @@ class IterativeXMLTree:
 
     def __init__(self, filepaths):
         self.filepaths = filepaths
-        self.is_root_verified = [False for _ in range(len(self.filepaths))]
 
     def root_tag_attrib(self, fp_idx=0):
         with open(self.filepaths[0], 'rb') as file:
@@ -113,28 +112,38 @@ class IterativeXMLTree:
             element.clear()
             return tag_attrib
 
-    def verify_root(self, fp_idx):
-        """Check that this filepath has the correct <smses> root element."""
-        if self.is_root_verified[fp_idx]:
-            return  # already checked
+    @staticmethod
+    def is_depth_one(element, filepath):
+        """Check that this element is at the depth intended for <sms> and <mms> elements, with some sanity checks."""
+        parent = element.getparent()
+        if parent is None:
+            # root tag, no parents at all
+            if element.tag != 'smses':
+                raise ValueError(f"Unexpected root tag {repr(element.tag)} in '{filepath}' "
+                                 f"(expected 'smses').")
+            return False
 
-        root_tag, _ = self.root_tag_attrib(fp_idx)
+        grandparent = parent.getparent()
+        if grandparent is not None:
+            # parent has another parent, so the parent must not be the root <smses> element
+            return False
 
-        if root_tag != 'smses':
-            raise ValueError(f"Unexpected root tag {repr(root_tag)} in {self.filepaths[fp_idx]} (expected 'smses').")
-        self.is_root_verified[fp_idx] = True
+        if element.tag not in EXPECTED_XML_TAGS:
+            raise ValueError(f"Encountered unexpected XML tag {repr(element.tag)} directly under root in '{filepath}'.")
+
+        return True
 
     def __iter__(self):
         """Generator to combine children (<sms> / <mms>) elements from multiple XML backups under a single tree."""
         for fp_idx, filepath in enumerate(self.filepaths):
-            self.verify_root(fp_idx)
-
             with open(filepath, 'rb') as file:
-                # TODO: detection of unexpected XML tags
-                tree = iterparse(file, huge_tree=True, encoding='UTF-8', tag=EXPECTED_XML_TAGS)
+                tree = iterparse(file, huge_tree=True, encoding='UTF-8')
 
                 try:
                     for event, element in tree:
+                        if not self.is_depth_one(element, filepath):
+                            continue
+
                         if event == 'end':
                             # TODO: ensure nobody else stores these elements
                             yield element
