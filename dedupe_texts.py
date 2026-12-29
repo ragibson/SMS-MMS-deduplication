@@ -179,7 +179,7 @@ class IterativeXMLTree:
                         continue
 
                     if event == 'end':
-                        # TODO: ensure nobody else stores these elements
+                        # NOTE: callers MUST NOT store these elements
                         yield element
                         element.clear()  # free(element)
                     else:
@@ -403,9 +403,8 @@ def deduplicate_messages_in_tree(tree, output_filepath, log_file, args):
                 child_tag, child_attributes = retrieve_message_properties_and_tag(child, args)
                 message_hash, message_hash_without_data = hash_message_attributes(child_attributes)
 
-                if message_hash in hashes_without_data_by_tag[child_tag]:
+                if message_hash in hashes_without_data_by_tag[child_tag] and not message_has_data(child_attributes):
                     # duplicate without a data field, so we remove it in favor of the one with data
-                    # TODO: fragile?
                     log_file.write(removal_summary(child, "duplicate without attachment", args))
                     removal_count += 1
                 elif message_hash in messages_included[child_tag]:
@@ -416,7 +415,7 @@ def deduplicate_messages_in_tree(tree, output_filepath, log_file, args):
                     messages_included[child_tag].add(message_hash)
 
                     # rewrite incremental MMS IDs
-                    # TODO: do we have a test for this logic? We should ALWAYS keep this behavior
+                    # TODO: We should ALWAYS keep this behavior and need to add a test for this
                     if "_id" in child.attrib:
                         child.attrib["_id"] = str(running_message_id)
                         running_message_id += 1
