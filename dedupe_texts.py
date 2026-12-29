@@ -8,11 +8,10 @@ import argparse
 import os
 import re
 from collections import defaultdict
-from io import BytesIO
 from time import time
 from hashlib import sha512
 
-from lxml.etree import XMLSyntaxError, parse, iterparse, xmlfile
+from lxml.etree import XMLSyntaxError, xmlfile, XMLPullParser
 
 EXPECTED_XML_TAGS = {'sms', 'mms'}  # treat any direct child tags other than this as a fatal error
 RELEVANT_FIELDS = ['date', 'address', 'body', 'text', 'subject', 'm_type', 'type', 'data']
@@ -73,9 +72,9 @@ def parse_arguments():
     return args
 
 
-def fix_utf16_surrogate_pairs(xml_content):
+def replace_surrogate_pair(match):
     """
-    Repair invalid XMLs that contain surrogate pairs.
+    Python re.Pattern repl to repair invalid XMLs that contain surrogate pairs.
 
     From https://en.wikipedia.org/wiki/UTF-16,
         High surrogates are 0xD800-0xDBFF
@@ -86,31 +85,67 @@ def fix_utf16_surrogate_pairs(xml_content):
         W1 = 110110yyyyyyyyyy      // 0xD800 + yyyyyyyyyy
         W2 = 110111xxxxxxxxxx      // 0xDC00 + xxxxxxxxxx
     """
-
-    def replace_surrogate_pair(match):
-        high, low = int(match.group(1)), int(match.group(2))
-        if 0xD800 <= high <= 0xDBFF and 0xDC00 <= low <= 0xDFFF:
-            codepoint = 0x10000 + ((high - 0xD800) << 10) + (low - 0xDC00)
-            return f'&#{codepoint};'
-        return match.group(0)
-
-    surrogate_re = re.compile(r'&#(\d+);&#(\d+);')
-    return surrogate_re.sub(replace_surrogate_pair, xml_content)
+    high, low = int(match.group(1)), int(match.group(2))
+    if 0xD800 <= high <= 0xDBFF and 0xDC00 <= low <= 0xDFFF:
+        codepoint = 0x10000 + ((high - 0xD800) << 10) + (low - 0xDC00)
+        return f'&#{codepoint};'.encode()
+    return match.group(0)
 
 
 class IterativeXMLTree:
-    """Class to abstract away some details of lxml.etree.iterparse to keep other script logic cleaner."""
+    """Class to abstract away iterative XML parsing details to keep other script logic cleaner."""
 
-    def __init__(self, filepaths):
+    def __init__(self, filepaths, fix_utf16):
         self.filepaths = filepaths
+        self.fix_utf16 = fix_utf16
+
+    @staticmethod
+    def _parser(filepath, fix_utf16, events=None, chunk_size=2**16):
+        """
+        iterparse-like XML parser that optionally repairs UTF-16 surrogate pairs mid-stream.
+
+        Chunk size of 2^16 = 64 KiB is chosen to match lxml's default for iterparse.
+        """
+        if fix_utf16:
+            # one-character less than two UTF-16 code units: "&#65535;&#65535;"
+            # have to keep this much safety margin to ensure we've seen the full (possible) surrogate pair
+            UTF16_SAFETY_BUFFER = 15
+            surrogate_re = re.compile(rb'&#(\d+);&#(\d+);')
+
+        # NOTE: lxml (and other Python XML parsing libraries) have issues with large XML files or element, usually
+        # crashing with cryptic or misleading error messages. It's suspected that this is due to poor memory management.
+        #
+        # For unknown reasons, the issue is worse on Windows systems, which fail on smaller files.
+        #
+        # Regardless, opening the file here and passing it to lxml relieves memory requirements and helps avoid crashes.
+        with open(filepath, 'rb') as file:
+            # huge_tree is required for larger backups
+            parser = XMLPullParser(huge_tree=True, encoding='UTF-8', events=events)
+            chunk_carryover = b""
+
+            while chunk := file.read(chunk_size):
+                if fix_utf16:
+                    repaired_chunk = surrogate_re.sub(replace_surrogate_pair, chunk_carryover + chunk)
+                    chunk_to_feed, chunk_carryover = (repaired_chunk[:-UTF16_SAFETY_BUFFER],
+                                                      repaired_chunk[-UTF16_SAFETY_BUFFER:])
+                else:
+                    chunk_to_feed = chunk
+
+                if chunk_to_feed:
+                    parser.feed(chunk_to_feed)
+                    yield from parser.read_events()
+
+            if chunk_carryover:
+                parser.feed(chunk_carryover)
+                yield from parser.read_events()
+            parser.close()
 
     def root_tag_attrib(self, fp_idx=0):
-        with open(self.filepaths[0], 'rb') as file:
-            tree = iterparse(file, huge_tree=True, encoding='UTF-8', events=('start', 'end'))
-            _, element = next(tree)
-            tag_attrib = (element.tag, dict(element.attrib))
-            element.clear()
-            return tag_attrib
+        tree = self._parser(self.filepaths[0], fix_utf16=self.fix_utf16, events=('start', 'end'))
+        _, element = next(tree)
+        tag_attrib = (element.tag, dict(element.attrib))
+        element.clear()
+        return tag_attrib
 
     @staticmethod
     def is_depth_one(element, filepath):
@@ -135,44 +170,23 @@ class IterativeXMLTree:
 
     def __iter__(self):
         """Generator to combine children (<sms> / <mms>) elements from multiple XML backups under a single tree."""
-        for fp_idx, filepath in enumerate(self.filepaths):
-            with open(filepath, 'rb') as file:
-                tree = iterparse(file, huge_tree=True, encoding='UTF-8')
+        for filepath in self.filepaths:
+            tree = self._parser(filepath, fix_utf16=self.fix_utf16)
 
-                try:
-                    for event, element in tree:
-                        if not self.is_depth_one(element, filepath):
-                            continue
+            try:
+                for event, element in tree:
+                    if not self.is_depth_one(element, filepath):
+                        continue
 
-                        if event == 'end':
-                            # TODO: ensure nobody else stores these elements
-                            yield element
-                            element.clear()  # free(element)
-                        else:
-                            raise ValueError(f"{event} event in IterativeXMLTree?")
-                except XMLSyntaxError as e:
-                    raise ValueError(f"Input file '{filepath}' is an illegal XML file! "
-                                     f"You may want to try rerunning with the --fix-utf16 flag.") from e
-
-
-def read_input_xml(filepath, fix_utf16=False):
-    # NOTE: lxml (and other Python XML parsing libraries) have issues with large XML files or element, usually
-    # crashing with cryptic or misleading error messages. It's suspected that this is due to poor memory management.
-    #
-    # For unknown reasons, the issue is worse on Windows systems, which fail on smaller files.
-    #
-    # Regardless, opening the file here and passing it to lxml relieves memory requirements and helps avoid crashes.
-    if fix_utf16:
-        with open(filepath, 'r', encoding='UTF-8') as file:
-            # TODO (memory): replace with streaming repair, no lxml parser needed at all.
-            #                Need to be careful when surrogate pairs span two chunks?
-            raise NotImplementedError("--fix-utf16 not yet implemented with iterparse.")
-            repaired_xml = fix_utf16_surrogate_pairs(file.read())
-            tree = parse(BytesIO(repaired_xml.encode('UTF-8')), parser=p)
-    else:
-        tree = IterativeXMLTree(filepath)
-
-    return tree
+                    if event == 'end':
+                        # TODO: ensure nobody else stores these elements
+                        yield element
+                        element.clear()  # free(element)
+                    else:
+                        raise ValueError(f"{event} event in IterativeXMLTree?")
+            except XMLSyntaxError as e:
+                raise ValueError(f"Input file '{filepath}' is an illegal XML file! "
+                                 f"You may want to try rerunning with the --fix-utf16 flag.") from e
 
 
 def retrieve_message_properties(child, args, disable_ignores=False):
@@ -443,7 +457,7 @@ if __name__ == "__main__":
     # read and optionally combine input XML file(s)
     print(f"Reading {', '.join(repr(fp) for fp in input_fps)}... ", end='', flush=True)
     st = time()
-    input_tree = IterativeXMLTree(input_fps)  # TODO: fix_utf16=args.fix_utf16
+    input_tree = IterativeXMLTree(input_fps, fix_utf16=args.fix_utf16)
     print(f"Done in {time() - st:.1f} s.")
 
     # search for duplicate messages and remove them from the XML tree
