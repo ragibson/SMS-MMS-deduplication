@@ -101,19 +101,19 @@ class IterativeXMLTree:
 
         self.filepaths = filepaths
         self.fix_utf16 = fix_utf16
+        if fix_utf16:
+            # one-character less than two UTF-16 code units: "&#65535;&#65535;"
+            # have to keep this much safety margin to ensure we've seen the full (possible) surrogate pair
+            self.UTF16_SAFETY_BUFFER = 15
+            # TODO: pre-existing issue where this misses an edge case like "&#123;&#65535;&#65535;"
+            self.surrogate_re = re.compile(rb'&#(\d+);&#(\d+);')
 
-    @staticmethod
-    def _parser(filepath, fix_utf16, events=None, chunk_size=2**16):
+    def _parser(self, filepath, events=None, chunk_size=2**16):
         """
         iterparse-like XML parser that optionally repairs UTF-16 surrogate pairs mid-stream.
 
         Chunk size of 2^16 = 64 KiB is chosen to match lxml's default for iterparse.
         """
-        if fix_utf16:
-            # one-character less than two UTF-16 code units: "&#65535;&#65535;"
-            # have to keep this much safety margin to ensure we've seen the full (possible) surrogate pair
-            UTF16_SAFETY_BUFFER = 15
-            surrogate_re = re.compile(rb'&#(\d+);&#(\d+);')
 
         # NOTE: lxml (and other Python XML parsing libraries) have issues with large XML files or element, usually
         # crashing with cryptic or misleading error messages. It's suspected that this is due to poor memory management.
@@ -127,10 +127,10 @@ class IterativeXMLTree:
             chunk_carryover = b""
 
             while chunk := file.read(chunk_size):
-                if fix_utf16:
-                    repaired_chunk = surrogate_re.sub(replace_surrogate_pair, chunk_carryover + chunk)
-                    chunk_to_feed, chunk_carryover = (repaired_chunk[:-UTF16_SAFETY_BUFFER],
-                                                      repaired_chunk[-UTF16_SAFETY_BUFFER:])
+                if self.fix_utf16:
+                    repaired_chunk = self.surrogate_re.sub(replace_surrogate_pair, chunk_carryover + chunk)
+                    chunk_to_feed, chunk_carryover = (repaired_chunk[:-self.UTF16_SAFETY_BUFFER],
+                                                      repaired_chunk[-self.UTF16_SAFETY_BUFFER:])
                 else:
                     chunk_to_feed = chunk
 
@@ -144,7 +144,7 @@ class IterativeXMLTree:
             parser.close()
 
     def root_tag_attrib(self):
-        tree = self._parser(self.filepaths[0], fix_utf16=self.fix_utf16, events=('start',))
+        tree = self._parser(self.filepaths[0], events=('start',))
         try:
             _, element = next(tree)
             tag_attrib = (element.tag, dict(element.attrib))
@@ -177,7 +177,7 @@ class IterativeXMLTree:
     def __iter__(self):
         """Generator to combine children (<sms> / <mms>) elements from multiple XML backups under a single tree."""
         for filepath in self.filepaths:
-            tree = self._parser(filepath, fix_utf16=self.fix_utf16)
+            tree = self._parser(filepath)
 
             try:
                 for event, element in tree:
@@ -198,6 +198,8 @@ class IterativeXMLTree:
                     raise ValueError(f"Input file '{filepath}' is an illegal XML file! "
                                      f"You may want to try rerunning with the --fix-utf16 flag.") from e
                 raise e
+            finally:
+                tree.close()
 
 
 def retrieve_message_properties(child, args, disable_ignores=False):
@@ -297,25 +299,14 @@ def strip_data_from_message(message_attributes):
     return tuple(filter(lambda x: x[0] != 'data', message_attributes))
 
 
-def hash_message_attributes(message_attributes, skip_hash_without_data=False):
+def hash_message_attributes(attributes):
     """
     Hash message attributes for future duplicate detection.
 
     SHA-512 was chosen as the fastest hashlib function with at least 256 bits of collision resistance.
         It also has no known attacks: https://en.wikipedia.org/wiki/Hash_function_security_summary
     """
-    message_hash = sha512('\0'.join(f'{k}\x1f{v}' for k, v in message_attributes).encode('utf-8')).digest()
-
-    # for some reason, some backup agents create duplicates without MMS
-    # attachments, so we have to check for that failure mode as well
-    if not skip_hash_without_data and message_has_data(message_attributes):
-        message_hash_without_data = sha512(
-            '\0'.join(f'{k}\x1f{v}' for k, v in strip_data_from_message(message_attributes)).encode('utf-8')
-        ).digest()
-    else:
-        message_hash_without_data = None
-
-    return message_hash, message_hash_without_data
+    return sha512('\0'.join(f'{k}\x1f{v}' for k, v in attributes).encode('utf-8')).digest()
 
 
 def removal_summary(element_to_remove, reason, args, field_length_limit=1000):
@@ -350,42 +341,42 @@ def deduplicate_messages_in_tree(tree, output_filepath, log_file, args):
     message_count_by_tag, unique_message_count_by_tag = defaultdict(int), defaultdict(int)
     hashes_by_tag = defaultdict(set)  # tag -> message attribute hashes
     hashes_without_data_by_tag = defaultdict(set)  # tag -> message attribute hashes without data field
-    messages_included = defaultdict(set)  # tag -> hashes already included in output tree
     removal_count = 0
 
     def retrieve_message_properties_and_tag(child, args):
         child_tag, child_attributes = child.tag, retrieve_message_properties(child, args)
-
-        if child_tag not in EXPECTED_XML_TAGS:
-            raise ValueError(f"Encountered unexpected XML tag {repr(child_tag)} directly under root. "
-                             f"Is the input file malformed?")
 
         if args.aggressive:
             assert len(AGGRESSIVE_RELEVANT_FIELDS) == 4  # sanity check this is date plus text/body/data
             child_tag = ' or '.join(EXPECTED_XML_TAGS)  # ignore message type
 
             # treat text/body identically
-            child_attributes = tuple({('text' if x[0] in ('text', 'body') else x[0],) + x[1:]
-                                      for x in child_attributes})
+            child_attributes = tuple(sorted({('text' if x[0] in ('text', 'body') else x[0],) + x[1:]
+                                             for x in child_attributes}))
 
         return child_tag, child_attributes
 
     # first pass to hash all messages
     for child in tree:
         child_tag, child_attributes = retrieve_message_properties_and_tag(child, args)
-        message_hash, message_hash_without_data = hash_message_attributes(child_attributes)
+        message_hash = hash_message_attributes(child_attributes)
 
         message_count_by_tag[child_tag] += 1
         hashes_by_tag[child_tag].add(message_hash)
-        if message_hash_without_data is not None:
+
+        # for some reason, some backup agents create duplicates without MMS
+        # attachments, so we have to check for that failure mode as well
+        if message_has_data(child_attributes):
+            message_hash_without_data = hash_message_attributes(strip_data_from_message(child_attributes))
             hashes_without_data_by_tag[child_tag].add(message_hash_without_data)
 
-    final_message_count = 0
     for tag in hashes_by_tag:
         # all unique messages AFTER removing the duplicates missing data/attachments.
         # Subtle! An element in hashes_by_tag that's also in hashes_without data is a duplicate missing the
         # attachment/data, so we will need to remove it in favor of the one with the attachment/data.
-        final_message_count += len(hashes_by_tag[tag] - hashes_without_data_by_tag.get(tag, set()))
+        hashes_by_tag[tag] -= hashes_without_data_by_tag.get(tag, set())
+        unique_message_count_by_tag[tag] = len(hashes_by_tag[tag])
+    final_message_count = sum(unique_message_count_by_tag.values())
 
     if final_message_count == sum(message_count_by_tag.values()):
         # no duplicates, skip output
@@ -412,38 +403,36 @@ def deduplicate_messages_in_tree(tree, output_filepath, log_file, args):
             xf.write("\n")
             for child in tree:
                 child_tag, child_attributes = retrieve_message_properties_and_tag(child, args)
-                message_hash, _ = hash_message_attributes(child_attributes, skip_hash_without_data=True)
+                message_hash = hash_message_attributes(child_attributes)
 
-                if message_hash in hashes_without_data_by_tag[child_tag] and not message_has_data(child_attributes):
+                if message_hash in hashes_by_tag[child_tag]:
+                    hashes_by_tag[child_tag].remove(message_hash)
+
+                    # rewrite incremental MMS IDs
+                    for it in child.iter():
+                        if "_id" in it.attrib:
+                            it.attrib["_id"] = str(running_message_id)
+                            running_message_id += 1
+
+                    # manual pretty printing for B&R style
+                    indent(child, space=" "*2, level=1)
+                    xf.write(" "*2, child, "\n", with_tail=False)
+                elif message_hash in hashes_without_data_by_tag[child_tag] and not message_has_data(child_attributes):
                     # duplicate without a data field, so we remove it in favor of the one with data
                     log_file.write(removal_summary(child, "duplicate without attachment", args))
                     removal_count += 1
-                elif message_hash in messages_included[child_tag]:
+                else:
                     # duplicate we've already included
                     log_file.write(removal_summary(child, "complete duplicate", args))
                     removal_count += 1
-                else:
-                    messages_included[child_tag].add(message_hash)
-
-                    # rewrite incremental MMS IDs
-                    if "_id" in child.attrib:
-                        child.attrib["_id"] = str(running_message_id)
-                        running_message_id += 1
-
-                    # manual pretty printing for B&R style
-                    indent(child, space=" "*4, level=1)
-                    xf.write(" "*4, child, "\n", with_tail=False)
-                    unique_message_count_by_tag[child_tag] += 1
 
     # sanity checks that the bookkeeping is correctly keeping track of removed messages
+    if any(hashes_by_tag.values()):
+        raise RuntimeError("Finished deduplication but did not output all unique messages!")
     original_total_count = sum(v for v in message_count_by_tag.values())
-    final_total_count = sum(v for v in unique_message_count_by_tag.values())
-    if original_total_count - removal_count != final_total_count:
+    if original_total_count - removal_count != final_message_count:
         raise RuntimeError(f"Removed {removal_count} messages from set of {original_total_count}, but ended up with "
-                           f"inconsistent number of messages {final_total_count}?")
-    if final_total_count != final_message_count:
-        raise RuntimeError(f"First pass calculation of {final_message_count} messages was not consistent with removing "
-                           f"{removal_count} messages from the original set of {original_total_count}?")
+                           f"inconsistent number of messages {final_message_count}?")
 
     return message_count_by_tag, unique_message_count_by_tag
 
