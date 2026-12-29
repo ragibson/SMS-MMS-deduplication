@@ -11,7 +11,7 @@ from collections import defaultdict
 from time import time
 from hashlib import sha512
 
-from lxml.etree import XMLSyntaxError, xmlfile, XMLPullParser
+from lxml.etree import XMLSyntaxError, xmlfile, XMLPullParser, indent
 
 EXPECTED_XML_TAGS = {'sms', 'mms'}  # treat any direct child tags other than this as a fatal error
 RELEVANT_FIELDS = ['date', 'address', 'body', 'text', 'subject', 'm_type', 'type', 'data']
@@ -385,7 +385,7 @@ def deduplicate_messages_in_tree(tree, output_filepath, log_file, args):
     # A few flags are required to match the SMS B&R format:
     #   1. encoding on xmlfile()
     #   2. write of xml_declaration with standalone tag
-    #   3. pretty_print on write() calls
+    #   3. manually perform pretty printing with indentation (lxml does not support pretty_print iteratively)
     # Open an output file here rather than passing a filepath to help avoid crashes, see read_input_xml() for details
     with open(output_fp, "wb") as output_file, xmlfile(output_file, encoding='UTF-8') as xf:
         xf.write_declaration(standalone=True)
@@ -398,7 +398,8 @@ def deduplicate_messages_in_tree(tree, output_filepath, log_file, args):
         root_tag, root_attrib = tree.root_tag_attrib()
         root_attrib["count"] = str(final_message_count)  # update to deduplicated message count
         running_message_id = 0
-        with xf.element(root_tag, root_attrib):  # outer <smses> element
+        with xf.element(root_tag, root_attrib, indent=b""):  # outer <smses> element
+            xf.write("\n")
             for child in tree:
                 child_tag, child_attributes = retrieve_message_properties_and_tag(child, args)
                 message_hash, message_hash_without_data = hash_message_attributes(child_attributes)
@@ -419,8 +420,9 @@ def deduplicate_messages_in_tree(tree, output_filepath, log_file, args):
                         child.attrib["_id"] = str(running_message_id)
                         running_message_id += 1
 
-                    # TODO: extra styling needed to match B&R format?
-                    xf.write(child, pretty_print=True)
+                    # manual pretty printing for B&R style
+                    indent(child, space=" "*4, level=1)
+                    xf.write(" "*4, child, "\n", with_tail=False)
                     unique_message_count_by_tag[child_tag] += 1
 
     # sanity checks that the bookkeeping is correctly keeping track of removed messages
