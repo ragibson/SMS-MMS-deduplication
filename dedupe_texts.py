@@ -11,7 +11,7 @@ from collections import defaultdict
 from time import time
 from hashlib import sha512
 
-from lxml.etree import XMLSyntaxError, xmlfile, XMLPullParser, indent
+from lxml.etree import XMLSyntaxError, xmlfile, XMLPullParser, indent, Comment, ProcessingInstruction
 
 EXPECTED_XML_TAGS = {'sms', 'mms'}  # treat any direct child tags other than this as a fatal error
 RELEVANT_FIELDS = ['date', 'address', 'body', 'text', 'subject', 'm_type', 'type', 'data']
@@ -143,13 +143,20 @@ class IterativeXMLTree:
                 yield from parser.read_events()
             parser.close()
 
-    def root_tag_attrib(self):
-        tree = self._parser(self.filepaths[0], events=('start',))
+    def root_header(self):
+        """Returns the root tag and leading XML comment header."""
+        tree = self._parser(self.filepaths[0], events=('start', 'comment', 'pi'))
+        header = []
         try:
-            _, element = next(tree)
-            tag_attrib = (element.tag, dict(element.attrib))
-            element.clear()
-            return tag_attrib
+            for event, element in tree:
+                if event == 'start':
+                    tag_attrib = (element.tag, dict(element.attrib))
+                    element.clear()
+                    return header, tag_attrib
+                elif event == 'comment':
+                    header.append(Comment(element.text))
+                elif event == 'pi':
+                    header.append(ProcessingInstruction(element.target, element.text))
         finally:
             tree.close()
 
@@ -389,14 +396,17 @@ def deduplicate_messages_in_tree(tree, output_filepath, log_file, args):
     #   3. manually perform pretty printing with indentation (lxml does not support pretty_print iteratively)
     # Open an output file rather than passing a filepath to help avoid crashes, see IterativeXMLTree._parser for details
     with open(output_filepath, "wb") as output_file, xmlfile(output_file, encoding='UTF-8') as xf:
+        header, (root_tag, root_attrib) = tree.root_header()
+
         xf.write_declaration(standalone=True)
+        for node in header:
+            xf.write(node, pretty_print=True)
 
         # We also need to rewrite some message IDs and counts:
         #   1. Total message count on root <smses> element
         #   2. Incremental (MMS) message IDs
         # Otherwise, backup utilities may fail to restore the file (falsely believing that they have somehow skipped
         # over messages or that the file itself is corrupt).
-        root_tag, root_attrib = tree.root_tag_attrib()
         root_attrib["count"] = str(final_message_count)  # update to deduplicated message count
         running_message_id = 0
         with xf.element(root_tag, root_attrib):  # outer <smses> element
@@ -425,6 +435,10 @@ def deduplicate_messages_in_tree(tree, output_filepath, log_file, args):
                     # duplicate we've already included
                     log_file.write(removal_summary(child, "complete duplicate", args))
                     removal_count += 1
+
+        # final trailing newline
+        xf.flush()
+        output_file.write(b"\n")
 
     # sanity checks that the bookkeeping is correctly keeping track of removed messages
     if any(hashes_by_tag.values()):
