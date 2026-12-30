@@ -2,6 +2,7 @@ import unittest
 from random import choice, seed
 import string
 import os
+import sys
 
 from shared_testing_functions import (run_deduplication, clean_up_test_output, TEST_OUTPUT_DIRECTORY)
 
@@ -16,7 +17,10 @@ class TestMemoryUsage(unittest.TestCase):
     def test_memory_usage(self, filename=MEMORY_TEST_CASE):
         """Check that deduplication memory usage does not scale with the input file size."""
         peak_rss = run_deduplication(filename, return_memory_usage=True)
-        memory_allowed = 50*1024*1024  # 50 MiB
+        if sys.platform == "darwin":  # Mac uses more memory
+            memory_allowed = 100*1024*1024  # 100 MiB
+        else:
+            memory_allowed = 50*1024*1024  # 50 MiB
         self.assertLess(peak_rss, memory_allowed, f"Deduplication used too much memory: {peak_rss/2**20:.1f} MB!")
 
     def setUp(self):
