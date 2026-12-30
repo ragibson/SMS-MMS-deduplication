@@ -487,3 +487,5 @@ if __name__ == "__main__":
 
     if input_message_counts == output_message_counts:
         print("No duplicate messages found. Skipped writing of output file.")
+    else:
+        print(f"Wrote to '{output_fp}'.")
