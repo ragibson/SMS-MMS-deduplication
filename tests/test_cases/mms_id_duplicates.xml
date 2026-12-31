@@ -1,0 +1,51 @@
+<?xml version='1.0' encoding='UTF-8' standalone='yes' ?>
+<smses count="8" type="full">
+    <sms protocol="0" address="+11111111111" date="1600000000000" type="1" subject="null"
+         body="Some text content here"/>
+    <mms _id="0" date="1700000000000" address="+11111111111~+11111111112">
+        <parts>
+            <part seq="0" ct="text/plain" chset="106" text="An MMS message"/>
+        </parts>
+        <addrs>
+            <addr address="+11111111110" type="137" charset="106"/>
+            <addr address="+11111111111" type="151" charset="106"/>
+            <addr address="+11111111112" type="151" charset="106"/>
+        </addrs>
+    </mms>
+    <sms protocol="0" address="+11111111111" date="1600000000000" type="1" subject="null"
+         body="Some text content here"/>
+    <mms _id="1" date="1700000000000" address="+11111111111~+11111111112">
+        <parts>
+            <part seq="0" ct="text/plain" chset="106" text="An MMS message"/>
+        </parts>
+        <addrs>
+            <addr address="+11111111110" type="137" charset="106"/>
+            <addr address="+11111111111" type="151" charset="106"/>
+            <addr address="+11111111112" type="151" charset="106"/>
+        </addrs>
+    </mms>
+    <sms protocol="0" address="+11111111111" date="1600000000000" type="1" subject="null"
+         body="Some text content here"/>
+    <mms _id="2" date="1700000000000" address="+11111111111~+11111111112">
+        <parts>
+            <part seq="0" ct="text/plain" chset="106" text="A different MMS message"/>
+        </parts>
+        <addrs>
+            <addr address="+11111111110" type="137" charset="106"/>
+            <addr address="+11111111111" type="151" charset="106"/>
+            <addr address="+11111111112" type="151" charset="106"/>
+        </addrs>
+    </mms>
+    <sms protocol="0" address="+11111111111" date="1600000000000" type="1" subject="null"
+         body="Some text content here"/>
+    <mms _id="2" date="1700000000000" address="+11111111111~+11111111112">
+        <parts>
+            <part seq="0" ct="text/plain" chset="106" text="A third MMS message"/>
+        </parts>
+        <addrs>
+            <addr address="+11111111110" type="137" charset="106"/>
+            <addr address="+11111111111" type="151" charset="106"/>
+            <addr address="+11111111112" type="151" charset="106"/>
+        </addrs>
+    </mms>
+</smses>

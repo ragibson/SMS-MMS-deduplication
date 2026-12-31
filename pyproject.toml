@@ -3,4 +3,4 @@ include = ["dedupe_texts.py"]
 parallel = true
 
 [tool.coverage.report]
-fail_under = 85
+fail_under = 87.5

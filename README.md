@@ -22,6 +22,9 @@ These conflicts tend to occur when using multiple backup agents over time or
 simultaneously. E.g., accidentally recovering data from Google's backups
 *and* Samsung's backups or simply changing manufacturers or carriers.
 
+Input is parsed iteratively and output is streamed to disk, so you can
+deduplicate files that are much larger than your system memory.
+
 If you intend to use this to remove duplicated messages on your device (rather
 than in your backup location), please read ["An important warning about
 deduplicating messages *on a device* in practice"](#ImportantWarning).
@@ -48,27 +51,27 @@ python3 dedupe_texts.py -i primary.xml -i secondary.xml -i tertiary.xml -o combi
 This will produce output of the following form.
 
 ```
-Reading 'example-input.xml'... Done in 8.1 s.
+Preparing 'example-input.xml'.
 Preparing log file 'deduplication-results.log'.
-Searching for duplicates... Done in 5.9 s.
+Searching for duplicates... Done in 13.4 s.
 Deduplication Summary:
     Message Type    |   Original Count   |      Removed       | Deduplicated Count 
         mms         |       24893        |       10325        |       14568        
         sms         |       19828        |         0          |       19828        
-Writing 'example-output.xml'... Done in 3.8 s
+Wrote to 'example-output.xml'.
 ```
 
 or
 
 ```
-Reading 'example-input.xml'... Done in 8.1 s.
+Preparing 'example-input.xml'.
 Preparing log file 'deduplication-results.log'.
-Searching for duplicates... Done in 5.8 s.
+Searching for duplicates... Done in 10.1 s.
 Deduplication Summary:
     Message Type    |   Original Count   |      Removed       | Deduplicated Count 
         mms         |       14341        |         0          |       14341        
         sms         |       19676        |         0          |       19676        
-No duplicate messages found. Skipping writing of output file.
+No duplicate messages found. Skipped writing of output file.
 ```
 
 If instead you get an `lxml.etree.XMLSyntaxError` like those below, please refer to
@@ -84,14 +87,7 @@ lxml.etree.XMLSyntaxError: Resource limit exceeded: Buffer size limit exceeded, 
 The log file contains sections of the following form for each removed message.
 
 ```
-Removing mms:
-    date: 1680729606000
- address: <REDACTED #1> | <REDACTED #2>
-    text: look at this amazing picture!
-  m_type: 128
-    type: 137 | 151
-
-In favor of keeping mms:
+Removing mms due to complete duplicate:
     date: 1680729606000
  address: <REDACTED #1> | <REDACTED #2>
     text: look at this amazing picture!
@@ -99,6 +95,8 @@ In favor of keeping mms:
     type: 137 | 151
     data: <LENGTH 539706 OMISSION>
 ```
+
+It will also specify when there are duplicates without attachments.
 
 ### Full Usage Details
 

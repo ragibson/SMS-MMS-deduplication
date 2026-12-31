@@ -1,6 +1,9 @@
 import os
 import re
 import sys
+import subprocess
+import psutil
+import time
 
 from lxml.etree import XMLParser, parse, XMLSyntaxError
 
@@ -62,17 +65,32 @@ def check_all_elements_unedited(input_filepaths, output_filepath):
     return all(element in input_elements for element in output_elements)
 
 
+def check_sequential_ids(xml_filepath):
+    """Verify that all "_id" values are sequential in the XML file."""
+    tree = read_input_xml(xml_filepath)
+    running_id = 0
+    for child in tree.getroot().iterchildren():
+        if "_id" in child.attrib:
+            if child.attrib["_id"] != str(running_id):
+                raise ValueError(f"Child IDs are not sequential in '{xml_filepath}'!")
+            running_id += 1
+    assert running_id > 0  # sanity check there was at least one ID
+    return True
+
+
 def clean_up_test_output(output_log_files=(TEST_OUTPUT_XML, TEST_LOG_FILE)):
     for fp in output_log_files:
         if os.path.exists(fp):
             os.unlink(fp)
 
 
-def run_deduplication(filepaths, flags=''):
+def run_deduplication(filepaths, flags='', return_memory_usage=False):
     """
     Runs the deduplication script on the given filepaths and flags.
 
     A single filepath can be provided as a string, or multiple filepaths as a list of strings.
+
+    Returns the largest observed memory usage in bytes if return_memory_usage=True.
     """
     if isinstance(filepaths, str):
         filepaths = [filepaths]
@@ -83,7 +101,26 @@ def run_deduplication(filepaths, flags=''):
     if os.path.basename(os.getcwd()) == "tests":
         script_location = os.path.join("..", script_location)
 
-    # this is gross, but probably okay for such a simple tool
-    os.system(f'"{sys.executable}" {script_location} '
-              + "".join(f" -i {os.path.join(TEST_OUTPUT_DIRECTORY, fp)}" for fp in filepaths)
-              + f" -o {TEST_OUTPUT_XML} -l {TEST_LOG_FILE} {flags}")
+    cmd = [sys.executable, script_location]
+    for fp in filepaths:
+        cmd += ["-i", os.path.join(TEST_OUTPUT_DIRECTORY, fp)]
+    cmd += ["-o", TEST_OUTPUT_XML, "-l", TEST_LOG_FILE] + flags.split()
+
+    proc = subprocess.Popen(cmd)
+    ps_proc = psutil.Process(proc.pid)
+    peak_rss = 0
+
+    while proc.poll() is None:
+        try:
+            mem_bytes = ps_proc.memory_info().rss
+            peak_rss = max(peak_rss, mem_bytes)
+        except psutil.NoSuchProcess:
+            break
+        time.sleep(0.001)  # checking every 1ms
+    proc.wait()
+
+    if proc.returncode != 0:
+        raise RuntimeError("Deduplication subprocess failed!")
+
+    if return_memory_usage:
+        return peak_rss

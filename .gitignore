@@ -2,6 +2,11 @@
 *_deduplicated.xml
 *_deduplication.log
 
+# File explicitly tagged for git ignore
+*_gitignore.*
+*-gitignore.*
+*-gitignore/
+
 # PyCharm IDE files
 .idea
 
