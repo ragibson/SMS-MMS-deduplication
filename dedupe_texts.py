@@ -145,6 +145,7 @@ class IterativeXMLTree:
 
     def root_header(self):
         """Returns the root tag and leading XML comment header."""
+        # The first file acts as the base tree, and all files' children (<sms> / <mms>) are appended in __iter__().
         tree = self._parser(self.filepaths[0], events=('start', 'comment', 'pi'))
         header = []
         try:
@@ -373,7 +374,7 @@ def deduplicate_messages_in_tree(tree, output_filepath, log_file, args):
 
         # for some reason, some backup agents create duplicates without MMS
         # attachments, so we have to check for that failure mode as well
-        if message_has_data(child_attributes):
+        if message_has_data(child_attributes):  # only fill in the data stripping info for messages with data
             message_hash_without_data = hash_message_attributes(strip_data_from_message(child_attributes))
             hashes_without_data_by_tag[child_tag].add(message_hash_without_data)
 
