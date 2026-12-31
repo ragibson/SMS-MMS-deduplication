@@ -4,7 +4,8 @@ import string
 import os
 import sys
 
-from shared_testing_functions import (run_deduplication, clean_up_test_output, TEST_OUTPUT_DIRECTORY)
+from shared_testing_functions import (run_deduplication, clean_up_test_output, check_all_elements_unedited,
+                                      read_message_count, TEST_OUTPUT_DIRECTORY, TEST_OUTPUT_XML)
 
 
 class TestMemoryUsage(unittest.TestCase):
@@ -22,6 +23,10 @@ class TestMemoryUsage(unittest.TestCase):
         else:
             memory_allowed = 50*1024*1024  # 50 MiB
         self.assertLess(peak_rss, memory_allowed, f"Deduplication used too much memory: {peak_rss/2**20:.1f} MB!")
+
+        deduplicated_count = read_message_count(TEST_OUTPUT_XML)
+        self.assertEqual((self.MEMORY_SMS_COUNT + self.MEMORY_MMS_COUNT)//2, deduplicated_count)
+        self.assertTrue(check_all_elements_unedited(filename, TEST_OUTPUT_XML))
 
     def setUp(self):
         """

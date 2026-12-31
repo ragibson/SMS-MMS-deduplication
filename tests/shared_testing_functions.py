@@ -12,9 +12,14 @@ TEST_LOG_FILE = "test_deduplication.log"
 TEST_OUTPUT_DIRECTORY = "tests" if os.path.basename(os.getcwd()) != "tests" else ""
 
 
-def read_message_count(filepath):
+def normalize_filepath(filepath):
     if filepath not in (TEST_OUTPUT_XML, TEST_LOG_FILE):
         filepath = os.path.join(TEST_OUTPUT_DIRECTORY, filepath)
+    return filepath
+
+
+def read_message_count(filepath):
+    filepath = normalize_filepath(filepath)
 
     try:
         tree = parse(filepath, parser=XMLParser(encoding="UTF-8"))
@@ -33,7 +38,7 @@ def read_message_count(filepath):
 
 
 def read_input_xml(filepath):
-    p = XMLParser(encoding='UTF-8')  # don't need to care about huge_tree in the tests
+    p = XMLParser(huge_tree=True, encoding='UTF-8')
     with open(filepath, 'rb') as file:
         return parse(file, parser=p)
 
@@ -44,7 +49,7 @@ def check_all_elements_unedited(input_filepaths, output_filepath):
         input_filepaths = [input_filepaths]
 
     # the input filepath is quoted as from tests/, but pytest executes from the root directory
-    input_filepaths = [os.path.join(TEST_OUTPUT_DIRECTORY, fp) for fp in input_filepaths]
+    input_filepaths = [normalize_filepath(fp) for fp in input_filepaths]
 
     for fp in (*input_filepaths, output_filepath):
         if not os.path.exists(fp):
@@ -78,6 +83,24 @@ def check_sequential_ids(xml_filepath):
     return True
 
 
+def check_headers_match(filepath1, filepath2):
+    """Check that XML header and comment match in both files."""
+    filepath1 = normalize_filepath(filepath1)
+    filepath2 = normalize_filepath(filepath2)
+
+    with open(filepath1, "r") as file1, open(filepath2, "r") as file2:
+        for line1, line2 in zip(file1.readlines(), file2.readlines()):
+            if line1.startswith("<?xml"):
+                continue
+
+            if line1 != line2:
+                return False
+
+            if line1.strip() == "-->":
+                break
+    return True
+
+
 def clean_up_test_output(output_log_files=(TEST_OUTPUT_XML, TEST_LOG_FILE)):
     for fp in output_log_files:
         if os.path.exists(fp):
@@ -103,7 +126,7 @@ def run_deduplication(filepaths, flags='', return_memory_usage=False):
 
     cmd = [sys.executable, script_location]
     for fp in filepaths:
-        cmd += ["-i", os.path.join(TEST_OUTPUT_DIRECTORY, fp)]
+        cmd += ["-i", normalize_filepath(fp)]
     cmd += ["-o", TEST_OUTPUT_XML, "-l", TEST_LOG_FILE] + flags.split()
 
     proc = subprocess.Popen(cmd)

@@ -1,0 +1,13 @@
+<?xml version='1.0' encoding='UTF-8' standalone='yes' ?>
+<!--File Created By SMS Backup & Restore v11.00.003 on 31/12/2026 12:34:56-->
+<!--
+
+To view this file in a more readable format, visit https://url
+
+-->
+<smses count="2" type="full">
+    <sms protocol="0" address="+11111111111" date="1600000000000" type="1" subject="null"
+         body="Some text content here"/>
+    <sms protocol="0" address="+11111111111" date="1600000000000" type="1" subject="null"
+         body="Some text content here"/>
+</smses>
