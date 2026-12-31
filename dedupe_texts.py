@@ -111,6 +111,7 @@ class IterativeXMLTree:
             raise ValueError("No input files provided to combine.")
 
         self.filepaths = filepaths
+        self.pass_number = 0
         self.fix_utf16 = fix_utf16
         if fix_utf16:
             # one-character less than two UTF-16 code units: "&#65535;&#65535;"
@@ -118,11 +119,13 @@ class IterativeXMLTree:
             self.UTF16_SAFETY_BUFFER = 15
             self.surrogate_re = surrogate_pair_regex()
 
-    def _parser(self, filepath, events=None, chunk_size=2**16):
+    def _parser(self, filepath, events=None, chunk_size=2**16, print_interval_mask=2**26 - 1):
         """
         iterparse-like XML parser that optionally repairs UTF-16 surrogate pairs mid-stream.
 
         Chunk size of 2^16 = 64 KiB is chosen to match lxml's default for iterparse.
+
+        The printing interval for the progress output is 2^26 bytes ~ 0.06 GiB.
         """
 
         # NOTE: lxml (and other Python XML parsing libraries) have issues with large XML files or element, usually
@@ -136,6 +139,7 @@ class IterativeXMLTree:
             parser = XMLPullParser(huge_tree=True, encoding='UTF-8', events=events)
             chunk_carryover = b""
 
+            chunk_total = 0
             while chunk := file.read(chunk_size):
                 if self.fix_utf16:
                     repaired_chunk = self.surrogate_re.sub(replace_surrogate_pair, chunk_carryover + chunk)
@@ -148,10 +152,17 @@ class IterativeXMLTree:
                     parser.feed(chunk_to_feed)
                     yield from parser.read_events()
 
+                chunk_total += len(chunk)
+                if chunk_total & print_interval_mask == 0:
+                    pass_name = "Reading pass" if self.pass_number == 0 else "Writing pass"
+                    print(f"\r{pass_name}: {chunk_total / 2**30:.1f} GiB", end='', flush=True)
+
             if chunk_carryover:
                 parser.feed(chunk_carryover)
                 yield from parser.read_events()
             parser.close()
+
+            print("\r" + " "*40 + "\r", end='', flush=True)
 
     def root_header(self):
         """Returns the root tag and leading XML comment header."""
@@ -218,6 +229,8 @@ class IterativeXMLTree:
                 raise e
             finally:
                 tree.close()
+
+        self.pass_number += 1
 
 
 def retrieve_message_properties(child, args, disable_ignores=False):
@@ -486,7 +499,7 @@ if __name__ == "__main__":
     # search for duplicate messages and remove them from the XML tree
     print(f"Preparing log file {repr(log_fp)}.")
     with open(log_fp, "w", encoding="utf-8") as log_file:
-        print("Searching for duplicates... ", end='', flush=True)
+        print("Searching for duplicates... ")
         st = time()
         input_message_counts, output_message_counts = deduplicate_messages_in_tree(
             input_tree, output_fp, log_file, args
