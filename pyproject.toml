@@ -4,3 +4,6 @@ parallel = true
 
 [tool.coverage.report]
 fail_under = 87.5
+
+[tool.pytest.ini_options]
+pythonpath = ["."]

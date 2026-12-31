@@ -92,6 +92,17 @@ def replace_surrogate_pair(match):
     return match.group(0)
 
 
+def surrogate_pair_regex():
+    """Compile regex to detect all UTF-16 surrogate pair sequences."""
+    # high surrogate 0xD800 (55296) - 0xDBFF (56319)
+    #   55296-55299 or 553**-559** or 560**-562** or 5630*-5631*
+    high = r'(?:5529[6-9]|55[3-9]\d\d|56[0-2]\d\d|563[0-1]\d)'
+    # low surrogate 0xDC00 (56320) - 0xDFFF (57343)
+    #   5632*-5639* or 564**-569** or 570**-572** or 5730*-5733* or 57340-57343
+    low = r'(?:563[2-9]\d|56[4-9]\d\d|57[0-2]\d\d|573[0-3]\d|5734[0-3])'
+    return re.compile(rf'&#({high});&#({low});'.encode())
+
+
 class IterativeXMLTree:
     """Class to abstract away iterative XML parsing details to keep other script logic cleaner."""
 
@@ -105,8 +116,7 @@ class IterativeXMLTree:
             # one-character less than two UTF-16 code units: "&#65535;&#65535;"
             # have to keep this much safety margin to ensure we've seen the full (possible) surrogate pair
             self.UTF16_SAFETY_BUFFER = 15
-            # TODO: pre-existing issue where this misses an edge case like "&#123;&#65535;&#65535;"
-            self.surrogate_re = re.compile(rb'&#(\d+);&#(\d+);')
+            self.surrogate_re = surrogate_pair_regex()
 
     def _parser(self, filepath, events=None, chunk_size=2**16):
         """
